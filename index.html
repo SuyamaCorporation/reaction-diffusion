@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>反応拡散シミュレーション（Gray-Scott）</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  html, body { height: 100%; margin: 0; background: #000; color: #e5e7eb; font-family: system-ui, -apple-system, "Hiragino Sans", "Yu Gothic UI", sans-serif; overflow: hidden; }
+  canvas { display: block; image-rendering: pixelated; cursor: crosshair; }
+  .panel { backdrop-filter: blur(10px); background: rgba(0, 5, 15, 0.78); border: 1px solid rgba(80, 120, 200, 0.25); }
+  input[type=range] { accent-color: #60a5fa; }
+  .badge { font-variant-numeric: tabular-nums; }
+  .pill { transition: all .15s; }
+  .pill-active { box-shadow: 0 0 0 2px #60a5fa inset, 0 0 10px rgba(96,165,250,.5); }
+</style>
+</head>
+<body>
+<div class="relative w-screen h-screen flex items-center justify-center">
+  <canvas id="cv" aria-label="反応拡散シミュレーションキャンバス"></canvas>
+
+  <header class="panel absolute top-3 left-3 right-3 md:right-auto rounded-xl px-4 py-2 flex items-center gap-3 z-20">
+    <h1 class="text-base md:text-lg font-semibold">反応拡散 (Gray-Scott)</h1>
+    <span id="info" class="text-xs text-cyan-300 badge hidden md:inline" aria-live="polite">step 0</span>
+  </header>
+
+  <aside class="panel absolute bottom-3 left-3 right-3 md:right-auto md:top-20 md:bottom-3 md:w-80 rounded-xl p-4 z-20 overflow-auto" aria-label="操作パネル">
+    <div class="space-y-3">
+      <div>
+        <label for="feed" class="text-xs flex justify-between"><span>feed (F)</span><span id="feedVal" class="text-cyan-300 badge">0.0550</span></label>
+        <input id="feed" type="range" min="0.01" max="0.1" step="0.001" value="0.055" class="w-full" aria-label="feed率">
+      </div>
+      <div>
+        <label for="kill" class="text-xs flex justify-between"><span>kill (k)</span><span id="killVal" class="text-cyan-300 badge">0.0620</span></label>
+        <input id="kill" type="range" min="0.04" max="0.07" step="0.001" value="0.062" class="w-full" aria-label="kill率">
+      </div>
+
+      <div>
+        <div class="text-xs mb-1.5">プリセット</div>
+        <div class="grid grid-cols-2 gap-1.5">
+          <button data-preset="spots"   class="pill rounded-md bg-slate-700/70 hover:bg-blue-700 py-1.5 text-xs" aria-label="斑点">斑点</button>
+          <button data-preset="coral"   class="pill rounded-md bg-slate-700/70 hover:bg-blue-700 py-1.5 text-xs" aria-label="サンゴ">サンゴ</button>
+          <button data-preset="maze"    class="pill rounded-md bg-slate-700/70 hover:bg-blue-700 py-1.5 text-xs" aria-label="迷路">迷路</button>
+          <button data-preset="fingerprint" class="pill rounded-md bg-slate-700/70 hover:bg-blue-700 py-1.5 text-xs" aria-label="指紋">指紋</button>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-3 gap-2">
+        <button id="playPause" class="pill rounded-lg bg-cyan-600 hover:bg-cyan-500 py-2 text-xs font-medium" aria-label="再生/停止">⏸ 停止</button>
+        <button id="reset" class="pill rounded-lg bg-slate-700 hover:bg-slate-600 py-2 text-xs font-medium" aria-label="リセット">⟲ リセット</button>
+        <button id="seed" class="pill rounded-lg bg-fuchsia-700 hover:bg-fuchsia-600 py-2 text-xs font-medium" aria-label="ランダム種">★ 種撒</button>
+      </div>
+
+      <p class="text-xs text-cyan-200/70">クリックで化学物質を追加 / ドラッグで描画</p>
+    </div>
+  </aside>
+</div>
+
+<script>
+(() => {
+  const cv = document.getElementById('cv');
+  const ctx = cv.getContext('2d');
+  const N = 160; // grid size
+  const PIX = 4;  // pixel scale (initial guess; will refit)
+  let scale = PIX;
+  let feed = 0.055;
+  let kill = 0.062;
+  const dA = 1.0, dB = 0.5;
+  const dt = 1.0;
+  let playing = true;
+  let step = 0;
+
+  let A = new Float32Array(N * N);
+  let B = new Float32Array(N * N);
+  let A2 = new Float32Array(N * N);
+  let B2 = new Float32Array(N * N);
+
+  function initField(seedCenter = true) {
+    for (let i=0; i<N*N; i++) { A[i] = 1; B[i] = 0; }
+    if (seedCenter) {
+      const cx = N/2|0, cy = N/2|0;
+      for (let y=-6; y<=6; y++) for (let x=-6; x<=6; x++) {
+        const ix = ((cy+y)*N + (cx+x));
+        B[ix] = 1;
+      }
+    }
+    step = 0;
+  }
+
+  function applyPreset(name) {
+    switch (name) {
+      case 'spots':       feed = 0.034; kill = 0.060; break;
+      case 'coral':       feed = 0.055; kill = 0.062; break;
+      case 'maze':        feed = 0.029; kill = 0.057; break;
+      case 'fingerprint': feed = 0.040; kill = 0.060; break;
+    }
+    document.getElementById('feed').value = feed;
+    document.getElementById('kill').value = kill;
+    document.getElementById('feedVal').textContent = feed.toFixed(4);
+    document.getElementById('killVal').textContent = kill.toFixed(4);
+    initField();
+  }
+
+  function resize() {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    // pick integer scale so NxN cells fit
+    scale = Math.max(2, Math.floor(Math.min(w, h) / N));
+    cv.width = N * scale; cv.height = N * scale;
+    cv.style.width = (N * scale) + 'px';
+    cv.style.height = (N * scale) + 'px';
+  }
+
+  // Simulation step (5-point Laplacian, wrap)
+  function simulate(iters = 8) {
+    for (let it=0; it<iters; it++) {
+      for (let y=0; y<N; y++) {
+        const ym = (y - 1 + N) % N;
+        const yp = (y + 1) % N;
+        for (let x=0; x<N; x++) {
+          const xm = (x - 1 + N) % N;
+          const xp = (x + 1) % N;
+          const i = y*N + x;
+          const a = A[i], b = B[i];
+          const lapA = (A[ym*N+x] + A[yp*N+x] + A[y*N+xm] + A[y*N+xp]) - 4 * a;
+          const lapB = (B[ym*N+x] + B[yp*N+x] + B[y*N+xm] + B[y*N+xp]) - 4 * b;
+          const abb = a * b * b;
+          A2[i] = a + (dA * lapA - abb + feed * (1 - a)) * dt;
+          B2[i] = b + (dB * lapB + abb - (kill + feed) * b) * dt;
+        }
+      }
+      [A, A2] = [A2, A];
+      [B, B2] = [B2, B];
+    }
+    step += iters;
+  }
+
+  // Render with offscreen ImageData at N x N then drawImage scaled
+  const off = document.createElement('canvas');
+  off.width = N; off.height = N;
+  const octx = off.getContext('2d');
+  const img = octx.createImageData(N, N);
+
+  function render() {
+    const data = img.data;
+    for (let i=0; i<N*N; i++) {
+      // Display B concentration, gradient blue (low) -> red (high)
+      const v = Math.max(0, Math.min(1, B[i]));
+      // smooth two-color blend through pink
+      const r = (v * 255) | 0;
+      const g = (v * 60) | 0;
+      const b = ((1 - v) * 200 + 30) | 0;
+      // darker base
+      const j = i * 4;
+      data[j] = r;
+      data[j+1] = g;
+      data[j+2] = b;
+      data[j+3] = 255;
+    }
+    octx.putImageData(img, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(off, 0, 0, cv.width, cv.height);
+  }
+
+  function loop() {
+    if (playing) simulate(8);
+    render();
+    document.getElementById('info').textContent = `step ${step}`;
+    requestAnimationFrame(loop);
+  }
+
+  // Interactions
+  function seedAt(clientX, clientY) {
+    const rect = cv.getBoundingClientRect();
+    const cx = Math.floor((clientX - rect.left) / rect.width * N);
+    const cy = Math.floor((clientY - rect.top) / rect.height * N);
+    const R = 4;
+    for (let dy=-R; dy<=R; dy++) for (let dx=-R; dx<=R; dx++) {
+      const xx = cx + dx, yy = cy + dy;
+      if (xx<0||xx>=N||yy<0||yy>=N) continue;
+      if (dx*dx + dy*dy <= R*R) {
+        B[yy*N+xx] = 1;
+        A[yy*N+xx] = 0.0;
+      }
+    }
+  }
+
+  let mouseDown = false;
+  cv.addEventListener('mousedown', e => { mouseDown = true; seedAt(e.clientX, e.clientY); });
+  cv.addEventListener('mousemove', e => { if (mouseDown) seedAt(e.clientX, e.clientY); });
+  window.addEventListener('mouseup', () => { mouseDown = false; });
+  cv.addEventListener('touchstart', e => { e.preventDefault(); for (const t of e.touches) seedAt(t.clientX, t.clientY); }, { passive: false });
+  cv.addEventListener('touchmove',  e => { e.preventDefault(); for (const t of e.touches) seedAt(t.clientX, t.clientY); }, { passive: false });
+
+  document.getElementById('feed').addEventListener('input', e => {
+    feed = +e.target.value;
+    document.getElementById('feedVal').textContent = feed.toFixed(4);
+  });
+  document.getElementById('kill').addEventListener('input', e => {
+    kill = +e.target.value;
+    document.getElementById('killVal').textContent = kill.toFixed(4);
+  });
+  document.querySelectorAll('[data-preset]').forEach(b => {
+    b.addEventListener('click', () => {
+      document.querySelectorAll('[data-preset]').forEach(x => x.classList.remove('pill-active'));
+      b.classList.add('pill-active');
+      applyPreset(b.dataset.preset);
+    });
+  });
+  document.getElementById('playPause').addEventListener('click', e => {
+    playing = !playing;
+    e.target.textContent = playing ? '⏸ 停止' : '▶ 再生';
+  });
+  document.getElementById('reset').onclick = () => initField();
+  document.getElementById('seed').onclick = () => {
+    for (let k=0; k<8; k++) {
+      const cx = (Math.random()*N)|0;
+      const cy = (Math.random()*N)|0;
+      for (let dy=-3; dy<=3; dy++) for (let dx=-3; dx<=3; dx++) {
+        const xx = (cx+dx+N)%N, yy = (cy+dy+N)%N;
+        B[yy*N+xx] = 1;
+        A[yy*N+xx] = 0;
+      }
+    }
+  };
+
+  window.addEventListener('resize', resize);
+  resize();
+  initField();
+  document.querySelector('[data-preset="coral"]').classList.add('pill-active');
+  loop();
+})();
+</script>
+</body>
+</html>
